@@ -4,9 +4,8 @@ from nnsvs.base import BaseModel
 from nnsvs.tacotron.decoder import MDNNonAttentiveDecoder
 from nnsvs.tacotron.decoder import NonAttentiveDecoder as TacotronNonAttentiveDecoder
 from nnsvs.tacotron.postnet import Postnet as TacotronPostnet
-from nnsvs.util import init_weights
+from nnsvs.util import init_weights, run_packed_rnn
 from torch import nn
-from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence
 
 __all__ = [
     "NonAttentiveDecoder",
@@ -282,9 +281,7 @@ class BiLSTMNonAttentiveDecoder(BaseModel):
 
         out = self.ff(x)
         out = self.conv(out.transpose(1, 2)).transpose(1, 2)
-        sequence = pack_padded_sequence(out, lengths, batch_first=True)
-        out, _ = self.lstm(sequence)
-        out, _ = pad_packed_sequence(out, batch_first=True)
+        out = run_packed_rnn(self.lstm, out, lengths)
         outs = self.decoder(out, lengths, y)
 
         if self.postnet is not None:
@@ -464,9 +461,7 @@ class BiLSTMMDNNonAttentiveDecoder(BaseModel):
 
         out = self.ff(x)
         out = self.conv(out.transpose(1, 2)).transpose(1, 2)
-        sequence = pack_padded_sequence(out, lengths, batch_first=True)
-        out, _ = self.lstm(sequence)
-        out, _ = pad_packed_sequence(out, batch_first=True)
+        out = run_packed_rnn(self.lstm, out, lengths)
         outs = self.decoder(out, lengths, y)
 
         return outs
