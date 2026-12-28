@@ -3,8 +3,8 @@
 #  Copyright 2019 Nagoya University (Tomoki Hayashi)
 #  Apache 2.0  (http://www.apache.org/licenses/LICENSE-2.0)
 
+from nnsvs.util import run_packed_rnn
 from torch import nn
-from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence
 
 
 def encoder_init(m):
@@ -67,11 +67,4 @@ class Encoder(nn.Module):
         """
         out = self.convs(seqs.transpose(1, 2)).transpose(1, 2)
 
-        if not isinstance(in_lens, list):
-            in_lens = in_lens.to("cpu")
-
-        out = pack_padded_sequence(out, in_lens, batch_first=True)
-        out, _ = self.blstm(out)
-        out, _ = pad_packed_sequence(out, batch_first=True)
-
-        return out
+        return run_packed_rnn(self.blstm, out, in_lens)

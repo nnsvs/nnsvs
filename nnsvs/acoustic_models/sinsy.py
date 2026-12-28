@@ -2,9 +2,8 @@ import torch
 from nnsvs.acoustic_models.util import predict_lf0_with_residual
 from nnsvs.base import BaseModel, PredictionType
 from nnsvs.mdn import MDNLayer, mdn_get_most_probable_sigma_and_mu
-from nnsvs.util import init_weights
+from nnsvs.util import init_weights, run_packed_rnn
 from torch import nn
-from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence
 
 __all__ = [
     "ResSkipF0FFConvLSTM",
@@ -149,9 +148,7 @@ class ResSkipF0FFConvLSTM(BaseModel):
         out = torch.cat([out, lf0_score], dim=-1)
 
         out = self.conv(out.transpose(1, 2)).transpose(1, 2)
-        sequence = pack_padded_sequence(out, lengths, batch_first=True)
-        out, _ = self.lstm(sequence)
-        out, _ = pad_packed_sequence(out, batch_first=True)
+        out = run_packed_rnn(self.lstm, out, lengths)
         out = torch.cat([out, x], dim=-1) if self.skip_inputs else out
 
         if self.use_mdn:

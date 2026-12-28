@@ -9,9 +9,8 @@ from nnsvs.mdn import MDNLayer, mdn_get_most_probable_sigma_and_mu
 from nnsvs.multistream import split_streams
 from nnsvs.transformer.attentions import sequence_mask
 from nnsvs.transformer.encoder import Encoder as _TransformerEncoder
-from nnsvs.util import init_weights
+from nnsvs.util import init_weights, run_packed_rnn
 from torch import nn
-from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence
 
 __all__ = [
     "ExtractFromInput",
@@ -390,11 +389,7 @@ class LSTMRNN(BaseModel):
         Returns:
             torch.Tensor: the output tensor
         """
-        if isinstance(lengths, torch.Tensor):
-            lengths = lengths.to("cpu")
-        x = pack_padded_sequence(x, lengths, batch_first=True)
-        out, _ = self.lstm(x)
-        out, _ = pad_packed_sequence(out, batch_first=True)
+        out = run_packed_rnn(self.lstm, x, lengths)
         out = self.hidden2out(out)
         return out
 
@@ -512,12 +507,8 @@ class RMDN(BaseModel):
         Returns:
             torch.Tensor: the output tensor
         """
-        if isinstance(lengths, torch.Tensor):
-            lengths = lengths.to("cpu")
         out = self.linear(x)
-        sequence = pack_padded_sequence(self.relu(out), lengths, batch_first=True)
-        out, _ = self.lstm(sequence)
-        out, _ = pad_packed_sequence(out, batch_first=True)
+        out = run_packed_rnn(self.lstm, self.relu(out), lengths)
         out = self.mdn(out)
         return out
 
@@ -906,11 +897,13 @@ class FFConvLSTM(BaseModel):
 
         out = self.ff(x)
         out = self.conv(out.transpose(1, 2)).transpose(1, 2)
-        sequence = pack_padded_sequence(
-            out, lengths, batch_first=True, enforce_sorted=self.enforce_sorted
+        out = run_packed_rnn(
+            self.lstm,
+            out,
+            lengths,
+            total_length=x.size(1),
+            enforce_sorted=self.enforce_sorted,
         )
-        out, _ = self.lstm(sequence)
-        out, _ = pad_packed_sequence(out, batch_first=True, total_length=x.size(1))
 
         return self.fc(out)
 
@@ -1150,14 +1143,13 @@ class LSTMEncoder(BaseModel):
             assert (x_ph_onehot.sum(-1) <= 1).all()
             x = self.emb(x_ph) + self.fc_in(torch.cat([x_first, x_last], dim=-1))
 
-        if isinstance(lengths, torch.Tensor):
-            lengths = lengths.to("cpu")
-        total_length = x.size(1)
-        x = pack_padded_sequence(
-            x, lengths, batch_first=True, enforce_sorted=self.enforce_sorted
+        out = run_packed_rnn(
+            self.lstm,
+            x,
+            lengths,
+            total_length=x.size(1),
+            enforce_sorted=self.enforce_sorted,
         )
-        out, _ = self.lstm(x)
-        out, _ = pad_packed_sequence(out, batch_first=True, total_length=total_length)
         out = self.hidden2out(out)
         return out
 

@@ -1,4 +1,5 @@
 import importlib
+import os
 import random
 from os.path import join
 from pathlib import Path
@@ -13,6 +14,7 @@ from nnsvs.multistream import get_static_features, get_static_stream_sizes
 from nnsvs.usfgan import USFGANWrapper
 from omegaconf import OmegaConf
 from torch import nn
+from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence
 
 try:
     from parallel_wavegan.utils import load_model
@@ -436,3 +438,89 @@ def load_vocoder(path, device, acoustic_config):
     vocoder.eval()
 
     return vocoder, vocoder_in_scaler, vocoder_config
+
+
+# Opt-in: NNSVS_UNPACKED_RNN=1 makes run_packed_rnn use run_unpacked_lstm on CUDA
+UNPACKED_RNN = os.environ.get("NNSVS_UNPACKED_RNN", "0") == "1"
+
+
+def run_unpacked_lstm(lstm, x, lengths, total_length=None):
+    """Compute the output of a packed LSTM without packing the input
+
+    cuDNN runs a packed LSTM with one or more kernel launches per time step. For a
+    padded input and a small hidden size (at most 128 for training), it uses the
+    persistent algorithm instead, which needs only one launch for all the time steps.
+    This is much faster when the launch overhead is dominant (e.g., WSL2).
+
+    Padded frames must not be fed to the backward direction before the valid ones, so
+    each layer and direction is a separate call, and the backward direction runs on
+    sequences reversed within their lengths. The weights of ``lstm`` are used as is.
+
+    Args:
+        lstm (nn.LSTM): LSTM with ``batch_first=True`` and without projection
+        x (torch.Tensor): padded input (B, T, C)
+        lengths (list): lengths of the sequences
+        total_length (int): length of the output. ``max(lengths)`` if None.
+
+    Returns:
+        torch.Tensor: output (B, total_length, D). Padded frames are zero.
+    """
+    T = max(lengths)
+    x = x[:, :T]
+    n = torch.tensor(lengths, device=x.device).unsqueeze(1)
+    t = torch.arange(T, device=x.device)
+    mask = t < n
+    # index to reverse the valid frames of each sequence
+    idx = torch.where(mask, n - 1 - t, t.expand_as(mask)).unsqueeze(-1)
+
+    out = x
+    for layer in range(lstm.num_layers):
+        if layer > 0 and lstm.dropout > 0:
+            out = nn.functional.dropout(out, lstm.dropout, lstm.training)
+        outs = []
+        for suffix in ["", "_reverse"] if lstm.bidirectional else [""]:
+            names = ["weight_ih", "weight_hh"]
+            if lstm.bias:
+                names += ["bias_ih", "bias_hh"]
+            params = [getattr(lstm, f"{name}_l{layer}{suffix}") for name in names]
+            inp = out.gather(1, idx.expand(-1, -1, out.size(-1))) if suffix else out
+            h0 = inp.new_zeros(1, inp.size(0), lstm.hidden_size)
+            y = torch._VF.lstm(
+                inp, (h0, h0), params, lstm.bias, 1, 0.0, lstm.training, False, True
+            )[0]
+            outs.append(y.gather(1, idx.expand(-1, -1, y.size(-1))) if suffix else y)
+        out = torch.cat(outs, dim=-1)
+    out = out * mask.unsqueeze(-1).to(out.dtype)
+    if total_length is not None:
+        out = nn.functional.pad(out, (0, 0, 0, total_length - T))
+    return out
+
+
+def run_packed_rnn(rnn, x, lengths, total_length=None, enforce_sorted=True):
+    """Run RNN on a batch of padded sequences with different lengths
+
+    Args:
+        rnn (nn.Module): RNN with ``batch_first=True``
+        x (torch.Tensor): padded input (B, T, C)
+        lengths (torch.Tensor or list): lengths of the sequences
+        total_length (int): length of the output. ``max(lengths)`` if None.
+        enforce_sorted (bool): see ``pack_padded_sequence``
+
+    Returns:
+        torch.Tensor: output (B, total_length, D). Padded frames are zero.
+    """
+    if isinstance(lengths, torch.Tensor):
+        lengths = lengths.to("cpu")
+    if (
+        UNPACKED_RNN
+        and x.is_cuda
+        and isinstance(rnn, nn.LSTM)
+        and getattr(rnn, "proj_size", 0) == 0
+    ):
+        return run_unpacked_lstm(rnn, x, [int(n) for n in lengths], total_length)
+    sequence = pack_padded_sequence(
+        x, lengths, batch_first=True, enforce_sorted=enforce_sorted
+    )
+    out, _ = rnn(sequence)
+    out, _ = pad_packed_sequence(out, batch_first=True, total_length=total_length)
+    return out
